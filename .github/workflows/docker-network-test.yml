@@ -1,0 +1,62 @@
+name: Docker Network Test
+
+on:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      - name: Create app-network
+        run: docker network create --driver bridge app-network
+
+      - name: Start PostgreSQL
+        run: |
+          docker run -d --name db --network app-network \
+            -e POSTGRES_PASSWORD=postgres -e POSTGRES_DB=appdb \
+            --health-cmd='pg_isready -h 127.0.0.1 -U postgres -d appdb' \
+            --health-interval=2s --health-timeout=3s --health-retries=20 postgres:16
+
+      - name: Build BackendApp image
+        run: docker build -t backend-app .
+
+      - name: Start BackendApp
+        run: |
+          timeout 45 bash -c 'until [ "$(docker inspect db --format="{{.State.Health.Status}}")" = healthy ]; do sleep 2; done'
+          docker run -d --name backend-container --network app-network \
+            -p 127.0.0.1:8080:8080 \
+            -e DB_CONNECTION='Host=db;Port=5432;Database=appdb;Username=postgres;Password=postgres' \
+            backend-app
+
+      - name: Verify container network and GET /items
+        run: |
+          network=$(docker network inspect app-network)
+          printf 'Network: '
+          jq -r '.[0] | "\(.Name) (\(.Driver))"' <<< "$network"
+          jq -r '.[0].Containers[] | "  \(.Name)  \(.IPv4Address)"' <<< "$network"
+          jq -e '.[0].Containers | map(.Name) | sort == ["backend-container", "db"]' <<< "$network" >/dev/null
+
+          curl --retry 10 --retry-connrefused --retry-delay 2 -fsS http://localhost:8080/items >/dev/null
+          docker exec -i db psql -U postgres -d appdb -v ON_ERROR_STOP=1 <<'SQL'
+          INSERT INTO "Items" ("Id", "Name") VALUES (3, 'Network check');
+          SQL
+
+          curl -fsS -o items.json -w 'GET /items: HTTP %{http_code}\n' http://localhost:8080/items
+          jq -c '.[]' items.json
+          jq -e '[.[].name] == ["Notebook", "Pencil", "Network check"]' items.json >/dev/null
+          echo 'PostgreSQL row returned through app-network.'
+
+      - name: Show container logs on failure
+        if: failure()
+        run: |
+          docker ps -a
+          docker logs db || true
+          docker logs backend-container || true
